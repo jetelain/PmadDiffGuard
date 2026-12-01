@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Pmad.DiffGuard/Pmad.DiffGuard.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Pmad.DiffGuard.Tests/Pmad.DiffGuard.Tests.csproj" />
+  </Folder>
+</Solution>
