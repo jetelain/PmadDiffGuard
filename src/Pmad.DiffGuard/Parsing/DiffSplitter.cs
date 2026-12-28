@@ -151,7 +151,8 @@ public static class DiffSplitter
                 Index = chunks.Count + 1,
                 FilePaths = chunkFiles.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
                 Content = chunkText,
-                ByteSize = Encoding.UTF8.GetByteCount(chunkText)
+                ByteSize = Encoding.UTF8.GetByteCount(chunkText),
+                SourceFiles = currentBatch.ToList()
             });
 
             currentBatch.Clear();
@@ -271,6 +272,196 @@ public static class DiffSplitter
         }
 
         return chunks;
+    }
+
+    /// <summary>
+    /// Semantically splits a single <see cref="DiffChunk"/> into smaller sub-chunks (used when an LLM request times out).
+    /// Multi-file chunks are partitioned at file boundaries to minimize size imbalance; single-file chunks are split by hunk or lines.
+    /// Returns the original chunk in a single-element list if it cannot be split further.
+    /// </summary>
+    public static IReadOnlyList<DiffChunk> SplitChunkInHalf(
+        DiffChunk chunk,
+        int minChunkBytes = 4_000,
+        bool filterDeletedLines = false,
+        int maxConsecutiveDeletedLines = 3)
+    {
+        ArgumentNullException.ThrowIfNull(chunk);
+
+        var files = chunk.SourceFiles is { Count: > 0 }
+            ? chunk.SourceFiles
+            : DiffParser.Parse(chunk.Content);
+
+        if (files.Count >= 2)
+        {
+            var fileSizes = files.Select(f => f.GetByteCount(Encoding.UTF8)).ToArray();
+            long totalBytes = 0;
+            foreach (var size in fileSizes)
+            {
+                totalBytes += size;
+            }
+
+            long bestDiff = long.MaxValue;
+            int bestSplitIdx = 1;
+            long leftBytes = 0;
+            for (int i = 0; i < files.Count - 1; i++)
+            {
+                leftBytes += fileSizes[i];
+                long rightBytes = totalBytes - leftBytes;
+                long diff = Math.Abs(leftBytes - rightBytes);
+                if (diff < bestDiff)
+                {
+                    bestDiff = diff;
+                    bestSplitIdx = i + 1;
+                }
+            }
+
+            var leftFiles = files.Take(bestSplitIdx).ToList();
+            var rightFiles = files.Skip(bestSplitIdx).ToList();
+
+            var leftChunk = BuildChunkFromFiles(leftFiles, 1, 2);
+            var rightChunk = BuildChunkFromFiles(rightFiles, 2, 2);
+            return [leftChunk, rightChunk];
+        }
+
+        if (files.Count == 1)
+        {
+            int effectiveMinBytes = Math.Max(256, minChunkBytes);
+            if (chunk.ByteSize <= effectiveMinBytes)
+            {
+                return [chunk];
+            }
+
+            var singleFile = files[0];
+            if (singleFile.Hunks.Count >= 2)
+            {
+                var hunkSizes = singleFile.Hunks.Select(h => h.GetByteCount(Encoding.UTF8)).ToArray();
+                long totalHunkBytes = 0;
+                foreach (var size in hunkSizes)
+                {
+                    totalHunkBytes += size;
+                }
+
+                long bestDiff = long.MaxValue;
+                int bestSplitIdx = 1;
+                long leftBytes = 0;
+                for (int i = 0; i < singleFile.Hunks.Count - 1; i++)
+                {
+                    leftBytes += hunkSizes[i];
+                    long rightBytes = totalHunkBytes - leftBytes;
+                    long diff = Math.Abs(leftBytes - rightBytes);
+                    if (diff < bestDiff)
+                    {
+                        bestDiff = diff;
+                        bestSplitIdx = i + 1;
+                    }
+                }
+
+                var leftFile = CloneFileWithHunks(singleFile, singleFile.Hunks.Take(bestSplitIdx).ToList());
+                var rightFile = CloneFileWithHunks(singleFile, singleFile.Hunks.Skip(bestSplitIdx).ToList());
+                return
+                [
+                    BuildChunkFromFiles([leftFile], 1, 2),
+                    BuildChunkFromFiles([rightFile], 2, 2)
+                ];
+            }
+
+            int targetBytes = Math.Max(effectiveMinBytes, chunk.ByteSize / 2);
+            var split = SplitIntoChunks(files, targetBytes, filterDeletedLines, maxConsecutiveDeletedLines);
+            if (split.Count >= 2)
+            {
+                return split;
+            }
+
+            int fallbackTarget = Math.Max(256, chunk.ByteSize / 2);
+            if (fallbackTarget < targetBytes)
+            {
+                split = SplitIntoChunks(files, fallbackTarget, filterDeletedLines, maxConsecutiveDeletedLines);
+                if (split.Count >= 2)
+                {
+                    return split;
+                }
+            }
+
+            return [chunk];
+        }
+
+        // Raw non-diff text fallback
+        if (chunk.ByteSize > Math.Max(256, minChunkBytes) && !string.IsNullOrEmpty(chunk.Content))
+        {
+            var lines = chunk.Content.Split('\n');
+            if (lines.Length >= 2)
+            {
+                int mid = lines.Length / 2;
+                var leftText = string.Join('\n', lines.Take(mid));
+                var rightText = string.Join('\n', lines.Skip(mid));
+                if (!string.IsNullOrWhiteSpace(leftText) && !string.IsNullOrWhiteSpace(rightText))
+                {
+                    return
+                    [
+                        new DiffChunk
+                        {
+                            Index = 1,
+                            TotalChunks = 2,
+                            FilePaths = chunk.FilePaths,
+                            Content = leftText,
+                            ByteSize = Encoding.UTF8.GetByteCount(leftText)
+                        },
+                        new DiffChunk
+                        {
+                            Index = 2,
+                            TotalChunks = 2,
+                            FilePaths = chunk.FilePaths,
+                            Content = rightText,
+                            ByteSize = Encoding.UTF8.GetByteCount(rightText)
+                        }
+                    ];
+                }
+            }
+        }
+
+        return [chunk];
+    }
+
+    private static FileDiff CloneFileWithHunks(FileDiff source, List<DiffHunk> hunks) => new()
+    {
+        FilePath = source.FilePath,
+        OldFilePath = source.OldFilePath,
+        NewFileMode = source.NewFileMode,
+        OldFileMode = source.OldFileMode,
+        OldBlobSha = source.OldBlobSha,
+        NewBlobSha = source.NewBlobSha,
+        IsNewFile = source.IsNewFile,
+        IsDeletedFile = source.IsDeletedFile,
+        IsRenamedFile = source.IsRenamedFile,
+        IsBinary = source.IsBinary,
+        HeaderLines = new List<string>(source.HeaderLines),
+        Hunks = hunks
+    };
+
+    private static DiffChunk BuildChunkFromFiles(IReadOnlyList<FileDiff> files, int index, int totalChunks)
+    {
+        var chunkContent = new StringBuilder();
+        var chunkFiles = new List<string>();
+
+        foreach (var f in files)
+        {
+            if (!string.IsNullOrEmpty(f.FilePath))
+            {
+                chunkFiles.Add(f.FilePath);
+            }
+            chunkContent.Append(f.ToText());
+        }
+
+        var chunkText = chunkContent.ToString();
+        return new DiffChunk
+        {
+            Index = index,
+            TotalChunks = totalChunks,
+            FilePaths = chunkFiles.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+            Content = chunkText,
+            ByteSize = Encoding.UTF8.GetByteCount(chunkText),
+            SourceFiles = files
+        };
     }
 
     private static FileDiff PrepareFileForChunking(FileDiff file, bool filterDeletedLines, int maxConsecutiveDeleted = 3)

@@ -1201,4 +1201,373 @@ public class LlmDiffSecurityJudgeTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => judge.ScanDiffAsync([], cts.Token));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => judge.ScanDiffAsync("", cts.Token));
     }
+
+    [Fact]
+    public async Task ScanDiffAsync_MultiFileChunkTimeoutWithHealthyProbe_SplitsOnFileBoundaryAndReturnsFindings()
+    {
+        var diff = $"""
+            diff --git a/a.c b/a.c
+            --- a/a.c
+            +++ b/a.c
+            @@ -1,1 +1,2 @@
+             int a = 0;
+            + // {new string('A', 250)}
+            diff --git a/b.c b/b.c
+            --- a/b.c
+            +++ b/b.c
+            @@ -1,1 +1,2 @@
+             int b = 0;
+            + system(user_input); // {new string('B', 250)}
+            """;
+
+        var seenPrompts = new List<string>();
+        bool probeCalled = false;
+        ReasoningEffort? probeEffort = null;
+
+        var client = new FakeChatClient((messages, options, ct) =>
+        {
+            var userText = messages.FirstOrDefault(m => m.Role == ChatRole.User)?.Text ?? string.Empty;
+            seenPrompts.Add(userText);
+
+            if (userText == "ping")
+            {
+                probeCalled = true;
+                probeEffort = options?.Reasoning?.Effort;
+                return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, """{"status":"OK","summary":"ok","findings":[]}""")));
+            }
+
+            if (userText.Contains("diff --git a/a.c", StringComparison.Ordinal) &&
+                userText.Contains("diff --git a/b.c", StringComparison.Ordinal))
+            {
+                throw new TimeoutException("Simulated timeout on combined chunk");
+            }
+
+            if (userText.Contains("system(user_input)", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, """
+                    {
+                      "status": "SECURITY_ISSUE",
+                      "summary": "Command injection",
+                      "findings": [
+                        {
+                          "severity": "Critical",
+                          "category": "BackdoorPattern",
+                          "file": "b.c",
+                          "line": 2,
+                          "title": "Command injection",
+                          "description": "Executes attacker-controlled command.",
+                          "snippet": "system(user_input);"
+                        }
+                      ]
+                    }
+                    """)));
+            }
+
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, """{"status":"OK","summary":"clean","findings":[]}""")));
+        });
+
+        var judge = new LlmDiffSecurityJudge(client, new LlmDiffSecurityJudgeOptions
+        {
+            MaxChunkBytes = 100_000,
+            SplitChunkOnTimeout = true,
+            MinSplitChunkBytes = 300,
+            MaxTimeoutSplitDepth = 2
+        });
+
+        var result = await judge.ScanDiffAsync(diff);
+
+        Assert.True(probeCalled);
+        Assert.Equal(ReasoningEffort.None, probeEffort);
+        Assert.Equal(2, result.ChunksEvaluated);
+        var finding = Assert.Single(result.Findings);
+        Assert.Equal("LLM-JUDGE-001", finding.RuleId);
+        Assert.Equal("b.c", finding.FilePath);
+        Assert.Equal(DiffRiskSeverity.Critical, finding.Severity);
+    }
+
+    [Fact]
+    public async Task ScanDiffAsync_SingleFileChunkTimeoutWithHealthyProbe_SplitsByHunkAndEvaluatesSubChunks()
+    {
+        var diff = $"""
+            diff --git a/big.c b/big.c
+            --- a/big.c
+            +++ b/big.c
+            @@ -1,2 +1,2 @@
+             int x = 1;
+            + // {new string('X', 300)}
+            @@ -50,2 +50,2 @@
+             int y = 2;
+            + execl("/bin/sh", "sh", payload); // {new string('Y', 300)}
+            """;
+
+        bool probeCalled = false;
+        var client = new FakeChatClient((messages, options, ct) =>
+        {
+            var userText = messages.FirstOrDefault(m => m.Role == ChatRole.User)?.Text ?? string.Empty;
+            if (userText == "ping")
+            {
+                probeCalled = true;
+                return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, """{"status":"OK","summary":"ok","findings":[]}""")));
+            }
+
+            if (userText.Contains("@@ -1,2", StringComparison.Ordinal) &&
+                userText.Contains("@@ -50,2", StringComparison.Ordinal))
+            {
+                throw new TimeoutException("Simulated timeout on single-file multi-hunk chunk");
+            }
+
+            if (userText.Contains("execl(", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, """
+                    {
+                      "status": "SECURITY_ISSUE",
+                      "summary": "Shell execution",
+                      "findings": [
+                        {
+                          "severity": "High",
+                          "category": "BackdoorPattern",
+                          "file": "big.c",
+                          "line": 51,
+                          "title": "Suspicious execl call",
+                          "description": "Executes shell with payload.",
+                          "snippet": "execl(\"/bin/sh\", \"sh\", payload);"
+                        }
+                      ]
+                    }
+                    """)));
+            }
+
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, """{"status":"OK","summary":"clean","findings":[]}""")));
+        });
+
+        var judge = new LlmDiffSecurityJudge(client, new LlmDiffSecurityJudgeOptions
+        {
+            MaxChunkBytes = 100_000,
+            SplitChunkOnTimeout = true,
+            MinSplitChunkBytes = 300,
+            MaxTimeoutSplitDepth = 2
+        });
+
+        var result = await judge.ScanDiffAsync(diff);
+
+        Assert.True(probeCalled);
+        Assert.True(result.ChunksEvaluated >= 2);
+        var finding = Assert.Single(result.Findings);
+        Assert.Equal("LLM-JUDGE-001", finding.RuleId);
+        Assert.Equal("big.c", finding.FilePath);
+    }
+
+    [Fact]
+    public async Task ScanDiffAsync_TimeoutWithFailingProbe_DoesNotSplitAndFailsClosed()
+    {
+        var diff = $"""
+            diff --git a/a.c b/a.c
+            --- a/a.c
+            +++ b/a.c
+            @@ -1,1 +1,2 @@
+             int a = 0;
+            + // {new string('A', 250)}
+            diff --git a/b.c b/b.c
+            --- a/b.c
+            +++ b/b.c
+            @@ -1,1 +1,2 @@
+             int b = 0;
+            + // {new string('B', 250)}
+            """;
+
+        int nonProbeCalls = 0;
+        bool probeCalled = false;
+
+        var client = new FakeChatClient((messages, options, ct) =>
+        {
+            var userText = messages.FirstOrDefault(m => m.Role == ChatRole.User)?.Text ?? string.Empty;
+            if (userText == "ping")
+            {
+                probeCalled = true;
+                throw new HttpRequestException("Backend unreachable");
+            }
+
+            nonProbeCalls++;
+            throw new TimeoutException("Timed out");
+        });
+
+        var judge = new LlmDiffSecurityJudge(client, new LlmDiffSecurityJudgeOptions
+        {
+            SplitChunkOnTimeout = true,
+            MinSplitChunkBytes = 300,
+            FailClosedOnError = true
+        });
+
+        var result = await judge.ScanDiffAsync(diff);
+
+        Assert.True(probeCalled);
+        Assert.Equal(1, nonProbeCalls);
+        var finding = Assert.Single(result.Findings);
+        Assert.Equal("LLM-JUDGE-ERROR", finding.RuleId);
+        Assert.Contains("probe", finding.Description, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task ScanDiffAsync_TimeoutWithSplitDisabled_DoesNotProbeOrSplit()
+    {
+        var diff = $"""
+            diff --git a/a.c b/a.c
+            --- a/a.c
+            +++ b/a.c
+            @@ -1,1 +1,2 @@
+             int a = 0;
+            + // {new string('A', 250)}
+            diff --git a/b.c b/b.c
+            --- a/b.c
+            +++ b/b.c
+            @@ -1,1 +1,2 @@
+             int b = 0;
+            + // {new string('B', 250)}
+            """;
+
+        int calls = 0;
+        var client = new FakeChatClient((messages, options, ct) =>
+        {
+            calls++;
+            throw new TimeoutException("Timed out");
+        });
+
+        var judge = new LlmDiffSecurityJudge(client, new LlmDiffSecurityJudgeOptions
+        {
+            SplitChunkOnTimeout = false,
+            MinSplitChunkBytes = 300,
+            FailClosedOnError = true
+        });
+
+        var result = await judge.ScanDiffAsync(diff);
+
+        Assert.Equal(1, calls);
+        var finding = Assert.Single(result.Findings);
+        Assert.Equal("LLM-JUDGE-ERROR", finding.RuleId);
+    }
+
+    [Fact]
+    public async Task ScanDiffAsync_TimeoutRespectsMaxDepthAndMinBytes_ReturnsError()
+    {
+        var diff = $"""
+            diff --git a/a.c b/a.c
+            --- a/a.c
+            +++ b/a.c
+            @@ -1,1 +1,2 @@
+             int a = 0;
+            + // {new string('A', 300)}
+            diff --git a/b.c b/b.c
+            --- a/b.c
+            +++ b/b.c
+            @@ -1,1 +1,2 @@
+             int b = 0;
+            + // {new string('B', 300)}
+            """;
+
+        var client = new FakeChatClient((messages, options, ct) =>
+        {
+            var userText = messages.FirstOrDefault(m => m.Role == ChatRole.User)?.Text ?? string.Empty;
+            if (userText == "ping")
+            {
+                return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, """{"status":"OK","findings":[]}""")));
+            }
+            throw new TimeoutException("Always times out");
+        });
+
+        var judge = new LlmDiffSecurityJudge(client, new LlmDiffSecurityJudgeOptions
+        {
+            SplitChunkOnTimeout = true,
+            MaxTimeoutSplitDepth = 1,
+            MinSplitChunkBytes = 300,
+            FailClosedOnError = true
+        });
+
+        var result = await judge.ScanDiffAsync(diff);
+
+        Assert.Equal(2, result.ChunksEvaluated);
+        Assert.All(result.Findings, f => Assert.Equal("LLM-JUDGE-ERROR", f.RuleId));
+    }
+
+    [Fact]
+    public async Task ScanChunkAsync_CallerCancellation_RethrowsWithoutProbing()
+    {
+        using var cts = new CancellationTokenSource();
+        int calls = 0;
+
+        var client = new FakeChatClient(async (messages, options, ct) =>
+        {
+            calls++;
+            cts.Cancel();
+            await Task.Delay(5_000, ct);
+            return new ChatResponse(new ChatMessage(ChatRole.Assistant, """{"status":"OK","findings":[]}"""));
+        });
+
+        var judge = new LlmDiffSecurityJudge(client, new LlmDiffSecurityJudgeOptions
+        {
+            SplitChunkOnTimeout = true,
+            MinSplitChunkBytes = 10,
+            RequestTimeout = TimeSpan.FromSeconds(30)
+        });
+
+        var chunk = new DiffChunk
+        {
+            Index = 1,
+            FilePaths = ["a.c", "b.c"],
+            Content = "+ line 1\n+ line 2\n+ line 3\n+ line 4"
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => judge.ScanChunkAsync(chunk, cts.Token));
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task ScanChunkAsync_RequestTimeoutCancelsSlowClient_ProbesAndSplits()
+    {
+        var diff = $"""
+            diff --git a/a.c b/a.c
+            --- a/a.c
+            +++ a/a.c
+            @@ -1,1 +1,2 @@
+             int a = 0;
+            + // {new string('A', 250)}
+            diff --git a/b.c b/b.c
+            --- a/b.c
+            +++ b/b.c
+            @@ -1,1 +1,2 @@
+             int b = 0;
+            + // {new string('B', 250)}
+            """;
+
+        bool probeCalled = false;
+        var client = new FakeChatClient(async (messages, options, ct) =>
+        {
+            var userText = messages.FirstOrDefault(m => m.Role == ChatRole.User)?.Text ?? string.Empty;
+            if (userText == "ping")
+            {
+                probeCalled = true;
+                return new ChatResponse(new ChatMessage(ChatRole.Assistant, """{"status":"OK","findings":[]}"""));
+            }
+
+            if (userText.Contains("a.c") && userText.Contains("b.c"))
+            {
+                await Task.Delay(5_000, ct);
+            }
+
+            return new ChatResponse(new ChatMessage(ChatRole.Assistant, """{"status":"OK","findings":[]}"""));
+        });
+
+        var judge = new LlmDiffSecurityJudge(client, new LlmDiffSecurityJudgeOptions
+        {
+            RequestTimeout = TimeSpan.FromMilliseconds(100),
+            ProbeTimeout = TimeSpan.FromSeconds(5),
+            SplitChunkOnTimeout = true,
+            MinSplitChunkBytes = 300
+        });
+
+        var result = await judge.ScanDiffAsync(diff);
+
+        Assert.True(probeCalled);
+        Assert.Equal(2, result.ChunksEvaluated);
+        Assert.Empty(result.Findings);
+    }
 }

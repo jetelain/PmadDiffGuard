@@ -336,4 +336,46 @@ public class CliCommandParsingTests
         Assert.DoesNotContain("*.cs", fakeLlm.LastOptions.TestFileGlobs);
         Assert.Contains("valid_tests/**", fakeLlm.LastOptions.TestFileGlobs);
     }
+
+    [Fact]
+    public async Task Parse_LlmReasoningAndTimeoutOptions_BindCorrectly()
+    {
+        var fakeGit = new FakeGitDiffProvider();
+        var fakeLlm = new FakeLlmJudgeClientFactory();
+        var fakeLoader = new FakeConfigLoader(new DiffGuardPolicy());
+        var runner = new DiffGuardRunner(gitProvider: fakeGit, llmFactory: fakeLlm);
+        var root = CommandLineConfiguration.CreateRootCommand(() => runner, fakeLoader);
+
+        int exitCode = await root.Parse("--staged --ollama-model Qwen4-35B-A3B:latest --llm-reasoning-effort medium --llm-timeout 90 --no-split-on-timeout").InvokeAsync();
+
+        Assert.Equal(ExitCodes.Success, exitCode);
+        Assert.NotNull(fakeLlm.LastOptions);
+        Assert.Equal("medium", fakeLlm.LastOptions!.LlmReasoningEffort);
+        Assert.Equal(90, fakeLlm.LastOptions.LlmRequestTimeoutSeconds);
+        Assert.False(fakeLlm.LastOptions.SplitChunkOnTimeout);
+    }
+
+    [Fact]
+    public async Task Parse_InvalidLlmReasoningEffort_ReturnsExitCodeError()
+    {
+        var stderr = new StringWriter();
+        var root = CommandLineConfiguration.CreateRootCommand(configLoader: new FakeConfigLoader(new DiffGuardPolicy()), errorWriter: stderr);
+
+        int exitCode = await root.Parse("--staged --ollama-model test --llm-reasoning-effort turbo").InvokeAsync();
+
+        Assert.Equal(ExitCodes.Error, exitCode);
+        Assert.Contains("Invalid LLM reasoning effort", stderr.ToString());
+    }
+
+    [Fact]
+    public async Task Parse_InvalidLlmTimeout_ReturnsExitCodeError()
+    {
+        var stderr = new StringWriter();
+        var root = CommandLineConfiguration.CreateRootCommand(configLoader: new FakeConfigLoader(new DiffGuardPolicy()), errorWriter: stderr);
+
+        int exitCode = await root.Parse("--staged --ollama-model test --llm-timeout 0").InvokeAsync();
+
+        Assert.Equal(ExitCodes.Error, exitCode);
+        Assert.Contains("--llm-timeout must be greater than zero", stderr.ToString());
+    }
 }

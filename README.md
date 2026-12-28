@@ -227,6 +227,12 @@ At the repository level, `diffguard` automatically discovers `.diffguard.json`, 
     "enabled": true,
     "provider": "openai",
     "model": "gpt-4.1-mini",
+    "reasoningEffort": "low",
+    "requestTimeoutSeconds": 180,
+    "splitChunkOnTimeout": true,
+    "maxTimeoutSplitDepth": 3,
+    "minSplitChunkBytes": 4000,
+    "probeTimeoutSeconds": 30,
     "maxChunkBytes": 120000,
     "filterDeletedLines": false,
     "failClosedOnError": true
@@ -262,6 +268,9 @@ At the repository level, `diffguard` automatically discovers `.diffguard.json`, 
 | `--openai-model <id>`| | Shorthand for `--llm-provider openai --llm-model <id>` | |
 | `--llm-endpoint <url>`| | Custom API endpoint for LLM provider | |
 | `--llm-api-key <key>`| | API key (or use `DIFFGUARD_API_KEY` / `OPENAI_API_KEY`) | |
+| `--llm-reasoning-effort <lvl>` | | Reasoning effort for reasoning-capable models: `none`, `low`, `medium`, `high`, `xhigh` | `low` |
+| `--llm-timeout <sec>` | | Per-request timeout in seconds for each LLM judge chunk | `180` |
+| `--no-split-on-timeout` | | Disable probe-gated automatic chunk splitting when a chunk times out | `false` |
 | `--no-llm` | | Explicitly disable LLM judge | `false` |
 | `--filter-deleted-lines` | | Compress contiguous blocks of deleted lines in LLM chunks | `false` |
 | `--max-chunk-bytes <n>` | | Maximum UTF-8 bytes per diff chunk sent to LLM judge | `120000` |

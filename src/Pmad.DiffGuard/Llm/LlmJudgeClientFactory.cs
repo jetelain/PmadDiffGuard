@@ -2,6 +2,8 @@ using System.ClientModel;
 using Microsoft.Extensions.AI;
 using OllamaSharp;
 using OpenAI;
+using Pmad.AI;
+using Pmad.AI.Reasoning;
 using Pmad.DiffGuard.Cli;
 
 namespace Pmad.DiffGuard.Llm;
@@ -19,6 +21,8 @@ public sealed class LlmJudgeClientFactory : ILlmJudgeClientFactory
             return (null, null);
         }
 
+        var effort = ReasoningEffortParser.ParseOrDefault(options.LlmReasoningEffort, ReasoningEffort.Low);
+
         switch (options.LlmProvider)
         {
             case LlmProviderKind.Ollama:
@@ -33,9 +37,7 @@ public sealed class LlmJudgeClientFactory : ILlmJudgeClientFactory
                     ? options.LlmModel
                     : "qwen3:8b";
 
-                var httpClient = new HttpClient { BaseAddress = new Uri(endpoint), Timeout = TimeSpan.FromMinutes(5) };
-                var ollamaClient = new OllamaApiClient(httpClient, modelId);
-                return (ollamaClient, new DisposableAction(() => { ollamaClient.Dispose(); httpClient.Dispose(); }));
+                return CreateOllamaClient(endpoint, modelId, effort);
             }
 
             case LlmProviderKind.OpenAI:
@@ -76,12 +78,51 @@ public sealed class LlmJudgeClientFactory : ILlmJudgeClientFactory
                     : "gpt-4.1-mini";
 
                 IChatClient chatClient = openAiClient.GetChatClient(modelId).AsIChatClient();
-                return (chatClient, null);
+                IChatClient wrapped = WrapOpenAiClientWithReasoning(chatClient, modelId, effort);
+                return (wrapped, wrapped);
             }
 
             default:
                 return (null, null);
         }
+    }
+
+    internal static (IChatClient Client, IDisposable Disposable) CreateOllamaClient(
+        string endpoint,
+        string modelId,
+        ReasoningEffort effort,
+        HttpMessageHandler? messageHandler = null)
+    {
+        var baseUri = new Uri(endpoint.TrimEnd('/') + "/");
+        var httpClient = messageHandler != null
+            ? new HttpClient(messageHandler, disposeHandler: false) { BaseAddress = baseUri, Timeout = Timeout.InfiniteTimeSpan }
+            : new HttpClient { BaseAddress = baseUri, Timeout = Timeout.InfiniteTimeSpan };
+
+        var ollamaClient = new OllamaApiClient(httpClient, modelId);
+        var reasoningClient = new OllamaReasoningChatClient(ollamaClient, httpClient, modelId, effort);
+        return (reasoningClient, new DisposableAction(() =>
+        {
+            reasoningClient.Dispose();
+            ollamaClient.Dispose();
+            httpClient.Dispose();
+        }));
+    }
+
+    internal static IChatClient WrapOpenAiClientWithReasoning(
+        IChatClient innerClient,
+        string modelId,
+        ReasoningEffort effort)
+    {
+        return new ChatClientBuilder(innerClient)
+            .UseReasoningOptions(opt =>
+            {
+                opt.ModelId = modelId;
+                opt.DefaultEffort = effort;
+                opt.PopulateChatOptionsReasoning = true;
+                opt.NormalizeEffortForOpenAi = true;
+                opt.SuppressUnsupportedTemperature = true;
+            })
+            .Build();
     }
 
     public static string NormalizeEndpointUri(string raw, int defaultPort)

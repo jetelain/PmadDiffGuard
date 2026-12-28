@@ -10,6 +10,7 @@ namespace Pmad.DiffGuard;
 /// <param name="CodebaseImpactPercent">Percentage of repository lines modified, if baseline stats are provided.</param>
 /// <param name="FileImpactPercent">Percentage of repository files modified, if baseline stats are provided.</param>
 /// <param name="MinimumRiskSeverity">Threshold severity at which <see cref="HasRisks"/> evaluates to true. Default: Medium.</param>
+/// <param name="ChunksEvaluated">Number of chunks evaluated by the LLM judge (including any timeout-split sub-chunks).</param>
 public sealed record DiffRiskScanResult(
     IReadOnlyList<DiffRiskFinding> Findings,
     int ChangedFilesCount,
@@ -17,7 +18,8 @@ public sealed record DiffRiskScanResult(
     int DeletedLinesCount,
     double? CodebaseImpactPercent = null,
     double? FileImpactPercent = null,
-    DiffRiskSeverity MinimumRiskSeverity = DiffRiskSeverity.Medium)
+    DiffRiskSeverity MinimumRiskSeverity = DiffRiskSeverity.Medium,
+    int ChunksEvaluated = 0)
 {
     /// <summary>
     /// Empty scan result with no findings and zero changes.

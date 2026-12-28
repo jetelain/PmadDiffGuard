@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Pmad.AI.Reasoning;
 using Pmad.DiffGuard.Cli;
 using Pmad.DiffGuard.Formatting;
 using Pmad.DiffGuard.Formatting.Sarif;
@@ -155,13 +156,21 @@ public sealed class DiffGuardRunner
                             FilterDeletedLines = options.FilterDeletedLines,
                             MaxConsecutiveDeletedLines = options.MaxConsecutiveDeletedLines,
                             FailClosedOnError = options.FailClosedOnError,
-                            IncludePromptInjectionCheck = options.EnablePromptInjection
+                            IncludePromptInjectionCheck = options.EnablePromptInjection,
+                            ReasoningEffort = ReasoningEffortParser.ParseOrDefault(options.LlmReasoningEffort, Microsoft.Extensions.AI.ReasoningEffort.Low),
+                            RequestTimeout = TimeSpan.FromSeconds(Math.Max(1, options.LlmRequestTimeoutSeconds)),
+                            SplitChunkOnTimeout = options.SplitChunkOnTimeout,
+                            MaxTimeoutSplitDepth = Math.Max(0, options.MaxTimeoutSplitDepth),
+                            MinSplitChunkBytes = Math.Max(1, options.MinSplitChunkBytes),
+                            ProbeTimeout = TimeSpan.FromSeconds(Math.Max(1, options.ProbeTimeoutSeconds))
                         };
 
                         var judge = new LlmDiffSecurityJudge(chatClient, judgeOptions);
                         var llmResult = await judge.ScanDiffAsync(files, cancellationToken).ConfigureAwait(false);
                         allFindings.AddRange(llmResult.Findings);
-                        llmChunksEvaluated = DiffSplitter.SplitIntoChunks(files, options.MaxChunkBytes, options.FilterDeletedLines, options.MaxConsecutiveDeletedLines).Count;
+                        llmChunksEvaluated = llmResult.ChunksEvaluated > 0
+                            ? llmResult.ChunksEvaluated
+                            : DiffSplitter.SplitIntoChunks(files, options.MaxChunkBytes, options.FilterDeletedLines, options.MaxConsecutiveDeletedLines).Count;
                     }
                     finally
                     {
