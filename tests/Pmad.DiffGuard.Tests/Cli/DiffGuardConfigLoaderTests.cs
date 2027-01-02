@@ -464,4 +464,91 @@ public class DiffGuardConfigLoaderTests
         Assert.True(policy.LockPolicy);
         Assert.False(policy.EnableTestTolerance);
     }
+
+    [Fact]
+    public void LoadPolicy_LlmReasoningAndTimeoutSettings_LoadCorrectly()
+    {
+        var virtualFs = new Dictionary<string, string>
+        {
+            ["/repo/.diffguard.json"] = """
+                {
+                    "llmJudge": {
+                        "reasoningEffort": "medium",
+                        "requestTimeoutSeconds": 120,
+                        "splitChunkOnTimeout": false,
+                        "maxTimeoutSplitDepth": 2,
+                        "minSplitChunkBytes": 8000,
+                        "probeTimeoutSeconds": 15
+                    }
+                }
+                """
+        };
+
+        var loader = new DiffGuardConfigLoader(
+            fileExists: virtualFs.ContainsKey,
+            readFile: p => virtualFs[p],
+            getEnv: _ => null,
+            customSystemPaths: [],
+            customUserPaths: []);
+
+        var policy = loader.LoadPolicy(repoRoot: "/repo");
+
+        Assert.Equal("medium", policy.LlmReasoningEffort);
+        Assert.Equal(120, policy.LlmRequestTimeoutSeconds);
+        Assert.False(policy.SplitChunkOnTimeout);
+        Assert.Equal(2, policy.MaxTimeoutSplitDepth);
+        Assert.Equal(8000, policy.MinSplitChunkBytes);
+        Assert.Equal(15, policy.ProbeTimeoutSeconds);
+    }
+
+    [Fact]
+    public void LoadPolicy_SystemLockPolicy_ResetsLowerTierLlmReasoningEffort()
+    {
+        var virtualFs = new Dictionary<string, string>
+        {
+            ["/repo/.diffguard.json"] = """
+                {
+                    "llmJudge": { "reasoningEffort": "xhigh" }
+                }
+                """,
+            ["/system/config.json"] = """
+                {
+                    "lockPolicy": true
+                }
+                """
+        };
+
+        var loader = new DiffGuardConfigLoader(
+            fileExists: virtualFs.ContainsKey,
+            readFile: p => virtualFs[p],
+            getEnv: _ => null,
+            customSystemPaths: ["/system/config.json"],
+            customUserPaths: []);
+
+        var policy = loader.LoadPolicy(repoRoot: "/repo");
+
+        Assert.Equal("low", policy.LlmReasoningEffort);
+    }
+
+    [Fact]
+    public void LoadPolicy_InvalidLlmReasoningEffort_ThrowsInvalidOperationException()
+    {
+        var virtualFs = new Dictionary<string, string>
+        {
+            ["/repo/.diffguard.json"] = """
+                {
+                    "llmJudge": { "reasoningEffort": "invalid-level" }
+                }
+                """
+        };
+
+        var loader = new DiffGuardConfigLoader(
+            fileExists: virtualFs.ContainsKey,
+            readFile: p => virtualFs[p],
+            getEnv: _ => null,
+            customSystemPaths: [],
+            customUserPaths: []);
+
+        Assert.Throws<InvalidOperationException>(() => loader.LoadPolicy(repoRoot: "/repo"));
+    }
 }

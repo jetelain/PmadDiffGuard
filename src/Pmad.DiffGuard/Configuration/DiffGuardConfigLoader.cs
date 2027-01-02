@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Pmad.AI.Reasoning;
 
 namespace Pmad.DiffGuard.Configuration;
 
@@ -505,6 +506,47 @@ public sealed class DiffGuardConfigLoader : IDiffGuardConfigLoader
             if (l.FilterDeletedLines.HasValue) policy.FilterDeletedLines = l.FilterDeletedLines.Value;
             if (l.MaxConsecutiveDeletedLines.HasValue) policy.MaxConsecutiveDeletedLines = l.MaxConsecutiveDeletedLines.Value;
             if (l.FailClosedOnError.HasValue) policy.FailClosedOnError = l.FailClosedOnError.Value;
+            if (!string.IsNullOrWhiteSpace(l.ReasoningEffort))
+            {
+                if (!ReasoningEffortParser.TryParse(l.ReasoningEffort, out var parsedEffort))
+                {
+                    throw new InvalidOperationException($"Invalid llmJudge.reasoningEffort '{l.ReasoningEffort}'. Valid values are: none, low, medium, high, xhigh.");
+                }
+                policy.LlmReasoningEffort = ReasoningEffortParser.ToCanonicalString(parsedEffort);
+            }
+            if (l.RequestTimeoutSeconds.HasValue)
+            {
+                if (l.RequestTimeoutSeconds.Value <= 0)
+                {
+                    throw new InvalidOperationException($"Invalid llmJudge.requestTimeoutSeconds '{l.RequestTimeoutSeconds.Value}'. Value must be greater than zero.");
+                }
+                policy.LlmRequestTimeoutSeconds = l.RequestTimeoutSeconds.Value;
+            }
+            if (l.SplitChunkOnTimeout.HasValue) policy.SplitChunkOnTimeout = l.SplitChunkOnTimeout.Value;
+            if (l.MaxTimeoutSplitDepth.HasValue)
+            {
+                if (l.MaxTimeoutSplitDepth.Value < 0)
+                {
+                    throw new InvalidOperationException($"Invalid llmJudge.maxTimeoutSplitDepth '{l.MaxTimeoutSplitDepth.Value}'. Value must be non-negative.");
+                }
+                policy.MaxTimeoutSplitDepth = l.MaxTimeoutSplitDepth.Value;
+            }
+            if (l.MinSplitChunkBytes.HasValue)
+            {
+                if (l.MinSplitChunkBytes.Value <= 0)
+                {
+                    throw new InvalidOperationException($"Invalid llmJudge.minSplitChunkBytes '{l.MinSplitChunkBytes.Value}'. Value must be greater than zero.");
+                }
+                policy.MinSplitChunkBytes = l.MinSplitChunkBytes.Value;
+            }
+            if (l.ProbeTimeoutSeconds.HasValue)
+            {
+                if (l.ProbeTimeoutSeconds.Value <= 0)
+                {
+                    throw new InvalidOperationException($"Invalid llmJudge.probeTimeoutSeconds '{l.ProbeTimeoutSeconds.Value}'. Value must be greater than zero.");
+                }
+                policy.ProbeTimeoutSeconds = l.ProbeTimeoutSeconds.Value;
+            }
         }
     }
 
@@ -537,6 +579,7 @@ public sealed class DiffGuardConfigLoader : IDiffGuardConfigLoader
             policy.LlmApiKey = null;
             policy.LlmProvider = null;
             policy.LlmModel = null;
+            policy.LlmReasoningEffort = "low";
         }
 
         // Apply System config values

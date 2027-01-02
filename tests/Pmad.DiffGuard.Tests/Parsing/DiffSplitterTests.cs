@@ -458,4 +458,78 @@ public class DiffSplitterTests
         Assert.Equal(3, chunks.Count);
         Assert.All(chunks, c => Assert.True(c.ByteSize <= maxChunkBytes, $"Chunk byte size {c.ByteSize} exceeded {maxChunkBytes}"));
     }
+
+    [Fact]
+    public void SplitChunkInHalf_MultiFileChunk_PartitionsOnFileBoundariesBalanced()
+    {
+        var diff = $"""
+            diff --git a/small1.c b/small1.c
+            --- a/small1.c
+            +++ b/small1.c
+            @@ -1,1 +1,2 @@
+             int a = 1;
+            + // {new string('A', 200)}
+            diff --git a/small2.c b/small2.c
+            --- a/small2.c
+            +++ b/small2.c
+            @@ -1,1 +1,2 @@
+             int b = 2;
+            + // {new string('B', 200)}
+            diff --git a/large3.c b/large3.c
+            --- a/large3.c
+            +++ b/large3.c
+            @@ -1,1 +1,2 @@
+             int c = 3;
+            + // {new string('C', 500)}
+            """;
+
+        var chunk = Assert.Single(DiffSplitter.SplitIntoChunks(diff, maxChunkBytes: 50_000));
+        var parts = DiffSplitter.SplitChunkInHalf(chunk, minChunkBytes: 100);
+
+        Assert.Equal(2, parts.Count);
+        Assert.Equal(["small1.c", "small2.c"], parts[0].FilePaths);
+        Assert.Equal(["large3.c"], parts[1].FilePaths);
+    }
+
+    [Fact]
+    public void SplitChunkInHalf_SingleFileMultiHunk_SplitsByHunks()
+    {
+        var diff = $"""
+            diff --git a/huge.c b/huge.c
+            --- a/huge.c
+            +++ b/huge.c
+            @@ -1,2 +1,2 @@
+             int a = 1;
+            + // {new string('A', 400)}
+            @@ -100,2 +100,2 @@
+             int b = 2;
+            + // {new string('B', 400)}
+            """;
+
+        var chunk = Assert.Single(DiffSplitter.SplitIntoChunks(diff, maxChunkBytes: 50_000));
+        var parts = DiffSplitter.SplitChunkInHalf(chunk, minChunkBytes: 300);
+
+        Assert.Equal(2, parts.Count);
+        Assert.All(parts, p => Assert.Equal(["huge.c"], p.FilePaths));
+        Assert.Contains("@@ -1,2", parts[0].Content);
+        Assert.Contains("@@ -100,2", parts[1].Content);
+    }
+
+    [Fact]
+    public void SplitChunkInHalf_BelowMinChunkBytes_ReturnsOriginalChunk()
+    {
+        var diff = """
+            diff --git a/tiny.c b/tiny.c
+            --- a/tiny.c
+            +++ b/tiny.c
+            @@ -1,1 +1,1 @@
+            +int a = 1;
+            """;
+
+        var chunk = Assert.Single(DiffSplitter.SplitIntoChunks(diff, maxChunkBytes: 50_000));
+        var parts = DiffSplitter.SplitChunkInHalf(chunk, minChunkBytes: 4_000);
+
+        Assert.Single(parts);
+        Assert.Same(chunk, parts[0]);
+    }
 }

@@ -71,6 +71,12 @@ public sealed class DiffGuardLlmJudgeConfigDto
     public bool? FilterDeletedLines { get; set; }
     public int? MaxConsecutiveDeletedLines { get; set; }
     public bool? FailClosedOnError { get; set; }
+    public string? ReasoningEffort { get; set; }
+    public int? RequestTimeoutSeconds { get; set; }
+    public bool? SplitChunkOnTimeout { get; set; }
+    public int? MaxTimeoutSplitDepth { get; set; }
+    public int? MinSplitChunkBytes { get; set; }
+    public int? ProbeTimeoutSeconds { get; set; }
 }
 
 [JsonSourceGenerationOptions(

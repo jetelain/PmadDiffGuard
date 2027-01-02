@@ -1,4 +1,5 @@
 using System.CommandLine;
+using Pmad.AI.Reasoning;
 using Pmad.DiffGuard.Configuration;
 using Pmad.DiffGuard.Execution;
 using Pmad.DiffGuard.Formatting;
@@ -162,6 +163,21 @@ public static class CommandLineConfiguration
             Description = "Do not emit LLM-JUDGE-ERROR if the LLM judge request fails."
         };
 
+        var llmReasoningEffortOption = new Option<string?>("--llm-reasoning-effort")
+        {
+            Description = "Reasoning effort level for reasoning-capable LLM models: none, low, medium, high, xhigh. Default: low."
+        };
+
+        var llmTimeoutOption = new Option<int?>("--llm-timeout")
+        {
+            Description = "Per-request timeout in seconds for each LLM judge chunk evaluation. Default: 180."
+        };
+
+        var noSplitOnTimeoutOption = new Option<bool>("--no-split-on-timeout")
+        {
+            Description = "Disable automatic chunk splitting when an LLM judge chunk times out."
+        };
+
         // Scanner Rules & Toggles
         var noDeterministicOption = new Option<bool>("--no-deterministic")
         {
@@ -273,6 +289,9 @@ public static class CommandLineConfiguration
             filterDeletedLinesOption,
             maxChunkBytesOption,
             failOpenOnLlmErrorOption,
+            llmReasoningEffortOption,
+            llmTimeoutOption,
+            noSplitOnTimeoutOption,
             noDeterministicOption,
             enablePromptInjectionOption,
             noPromptInjectionOption,
@@ -593,6 +612,43 @@ public static class CommandLineConfiguration
                 }
             }
 
+            // Reasoning effort resolution
+            var reasoningEffortRaw = parseResult.GetValue(llmReasoningEffortOption);
+            string resolvedReasoningEffort = policy.LlmReasoningEffort;
+            if (!string.IsNullOrWhiteSpace(reasoningEffortRaw))
+            {
+                if (!ReasoningEffortParser.TryParse(reasoningEffortRaw, out var parsedEffort))
+                {
+                    await err.WriteLineAsync($"[ERROR] Invalid LLM reasoning effort '{reasoningEffortRaw}'. Valid values are: none, low, medium, high, xhigh.").ConfigureAwait(false);
+                    return ExitCodes.Error;
+                }
+
+                if (policy.LockPolicy)
+                {
+                    await err.WriteLineAsync("[WARNING] LLM reasoning effort is locked by system configuration and cannot be overridden.").ConfigureAwait(false);
+                }
+                else
+                {
+                    resolvedReasoningEffort = ReasoningEffortParser.ToCanonicalString(parsedEffort);
+                }
+            }
+
+            // LLM per-request timeout resolution
+            var llmTimeoutRaw = parseResult.GetValue(llmTimeoutOption);
+            int resolvedLlmTimeoutSeconds = policy.LlmRequestTimeoutSeconds;
+            if (llmTimeoutRaw.HasValue)
+            {
+                if (llmTimeoutRaw.Value <= 0)
+                {
+                    await err.WriteLineAsync("[ERROR] --llm-timeout must be greater than zero.").ConfigureAwait(false);
+                    return ExitCodes.Error;
+                }
+                resolvedLlmTimeoutSeconds = llmTimeoutRaw.Value;
+            }
+
+            bool noSplitOnTimeoutPassed = parseResult.GetResult(noSplitOnTimeoutOption) is { Implicit: false };
+            bool splitChunkOnTimeout = !noSplitOnTimeoutPassed && policy.SplitChunkOnTimeout;
+
             // 6. Resolve Minimum Severity
             var minSeverityRaw = parseResult.GetValue(minSeverityOption);
             DiffRiskSeverity minSeverity = policy.MinimumRiskSeverity;
@@ -808,6 +864,12 @@ public static class CommandLineConfiguration
                 FilterDeletedLines = parseResult.GetValue(filterDeletedLinesOption) || policy.FilterDeletedLines,
                 MaxConsecutiveDeletedLines = policy.MaxConsecutiveDeletedLines,
                 FailClosedOnError = failClosedOnError,
+                LlmReasoningEffort = resolvedReasoningEffort,
+                LlmRequestTimeoutSeconds = resolvedLlmTimeoutSeconds,
+                SplitChunkOnTimeout = splitChunkOnTimeout,
+                MaxTimeoutSplitDepth = policy.MaxTimeoutSplitDepth,
+                MinSplitChunkBytes = policy.MinSplitChunkBytes,
+                ProbeTimeoutSeconds = policy.ProbeTimeoutSeconds,
                 LoadedConfigPaths = policy.LoadedConfigPaths
             };
 

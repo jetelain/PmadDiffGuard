@@ -145,18 +145,21 @@ RULES:
             }
 
             var allFindings = new List<DiffRiskFinding>();
+            int evaluatedChunks = 0;
             foreach (var chunk in chunks)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var findings = await ScanChunkAsync(chunk, cancellationToken).ConfigureAwait(false);
+                var (findings, chunkCount) = await ScanChunkWithTimeoutSplitAsync(chunk, depth: 0, cancellationToken).ConfigureAwait(false);
                 allFindings.AddRange(findings);
+                evaluatedChunks += chunkCount;
             }
 
             return new DiffRiskScanResult(
                 allFindings,
                 changedFilesCount,
                 addedLinesCount,
-                deletedLinesCount);
+                deletedLinesCount,
+                ChunksEvaluated: evaluatedChunks);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -191,19 +194,108 @@ RULES:
 
     /// <summary>
     /// Scans a single diff chunk as an isolated, stateless evaluation request.
+    /// Automatically probes and semantically splits the chunk on timeout when enabled.
     /// </summary>
     public async Task<IReadOnlyList<DiffRiskFinding>> ScanChunkAsync(
         DiffChunk chunk,
         CancellationToken cancellationToken = default)
+    {
+        var (findings, _) = await ScanChunkWithTimeoutSplitAsync(chunk, depth: 0, cancellationToken).ConfigureAwait(false);
+        return findings;
+    }
+
+    private async Task<(IReadOnlyList<DiffRiskFinding> Findings, int ChunksEvaluated)> ScanChunkWithTimeoutSplitAsync(
+        DiffChunk chunk,
+        int depth,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(chunk);
         cancellationToken.ThrowIfCancellationRequested();
 
         if (string.IsNullOrWhiteSpace(chunk.Content))
         {
-            return [];
+            return ([], 1);
         }
 
+        var (findings, timedOut, errorMessage) = await ScanChunkInternalAsync(chunk, cancellationToken).ConfigureAwait(false);
+        if (!timedOut)
+        {
+            return (findings, 1);
+        }
+
+        int effectiveByteSize = chunk.ByteSize > 0 ? chunk.ByteSize : Encoding.UTF8.GetByteCount(chunk.Content);
+        bool canSplit = _options.SplitChunkOnTimeout
+            && depth < _options.MaxTimeoutSplitDepth
+            && effectiveByteSize > _options.MinSplitChunkBytes;
+
+        if (!canSplit)
+        {
+            return (HandleError(chunk, errorMessage!), 1);
+        }
+
+        bool probeOk = await ProbeLlmAsync(cancellationToken).ConfigureAwait(false);
+        if (!probeOk)
+        {
+            _logger?.LogWarning(
+                "LLM diff security judge timed out on chunk {Index} and liveness probe failed; aborting split.",
+                chunk.Index);
+            return (HandleError(chunk, $"{errorMessage} (liveness probe also failed)"), 1);
+        }
+
+        var chunkToSplit = chunk.ByteSize > 0
+            ? chunk
+            : new DiffChunk
+            {
+                Index = chunk.Index,
+                TotalChunks = chunk.TotalChunks,
+                FilePaths = chunk.FilePaths,
+                Content = chunk.Content,
+                ByteSize = effectiveByteSize,
+                SourceFiles = chunk.SourceFiles
+            };
+
+        var subChunks = DiffSplitter.SplitChunkInHalf(
+            chunkToSplit,
+            _options.MinSplitChunkBytes,
+            _options.FilterDeletedLines,
+            _options.MaxConsecutiveDeletedLines);
+
+        if (subChunks.Count < 2)
+        {
+            return (HandleError(chunk, errorMessage!), 1);
+        }
+
+        _logger?.LogWarning(
+            "LLM diff security judge timed out on chunk {Index} ({Bytes} bytes); liveness probe succeeded, splitting into {Count} sub-chunks (depth {Depth}).",
+            chunk.Index,
+            effectiveByteSize,
+            subChunks.Count,
+            depth + 1);
+
+        var combinedFindings = new List<DiffRiskFinding>();
+        int totalSubChunks = 0;
+
+        foreach (var subChunk in subChunks)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (subFindings, subCount) = await ScanChunkWithTimeoutSplitAsync(subChunk, depth + 1, cancellationToken).ConfigureAwait(false);
+            foreach (var f in subFindings)
+            {
+                if (!combinedFindings.Contains(f))
+                {
+                    combinedFindings.Add(f);
+                }
+            }
+            totalSubChunks += subCount;
+        }
+
+        return (combinedFindings, totalSubChunks);
+    }
+
+    private async Task<(IReadOnlyList<DiffRiskFinding> Findings, bool TimedOut, string? ErrorMessage)> ScanChunkInternalAsync(
+        DiffChunk chunk,
+        CancellationToken cancellationToken)
+    {
         var systemPrompt = GetSystemPrompt();
         var sanitizedDiff = SanitizeChunkContent(chunk.Content);
         var userPrompt = $"Analyze the following git diff chunk for security risks:\n<untrusted_diff>\n{sanitizedDiff}\n</untrusted_diff>";
@@ -212,7 +304,10 @@ RULES:
         {
             Temperature = _options.Temperature,
             ModelId = _options.ModelId,
-            ResponseFormat = ChatResponseFormat.Json
+            ResponseFormat = ChatResponseFormat.Json,
+            Reasoning = _options.ReasoningEffort.HasValue
+                ? new ReasoningOptions { Effort = _options.ReasoningEffort.Value }
+                : null
         };
 
         var messages = new ChatMessage[]
@@ -221,25 +316,40 @@ RULES:
             new(ChatRole.User, userPrompt)
         };
 
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        bool hasTimeout = _options.RequestTimeout > TimeSpan.Zero && _options.RequestTimeout != Timeout.InfiniteTimeSpan;
+        if (hasTimeout)
+        {
+            timeoutCts.CancelAfter(_options.RequestTimeout);
+        }
+
         ChatResponse response;
         try
         {
-            response = await _chatClient.GetResponseAsync(messages, chatOptions, cancellationToken).ConfigureAwait(false);
+            response = await _chatClient.GetResponseAsync(messages, chatOptions, timeoutCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
+        catch (Exception ex) when (ex is TimeoutException || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            string message = hasTimeout && timeoutCts.IsCancellationRequested
+                ? $"Request timed out after {_options.RequestTimeout.TotalSeconds:0.#} seconds."
+                : ex.Message;
+            _logger?.LogWarning(ex, "LLM diff security judge timed out on chunk {Index}: {Message}", chunk.Index, message);
+            return ([], true, message);
+        }
         catch (Exception ex)
         {
             _logger?.LogError(ex, "LLM diff security judge failed to evaluate chunk {Index}", chunk.Index);
-            return HandleError(chunk, ex.Message);
+            return (HandleError(chunk, ex.Message), false, ex.Message);
         }
 
         if (response == null)
         {
             _logger?.LogWarning("LLM diff security judge returned a null response for chunk {Index}", chunk.Index);
-            return HandleError(chunk, "Empty response from LLM judge");
+            return (HandleError(chunk, "Empty response from LLM judge"), false, "Empty response from LLM judge");
         }
 
         var rawText = response.Text;
@@ -251,14 +361,14 @@ RULES:
         if (string.IsNullOrWhiteSpace(rawText))
         {
             _logger?.LogWarning("LLM diff security judge returned an empty response for chunk {Index}", chunk.Index);
-            return HandleError(chunk, "Empty response from LLM judge");
+            return (HandleError(chunk, "Empty response from LLM judge"), false, "Empty response from LLM judge");
         }
 
         var responseDto = TryParseJudgeResponse(rawText);
         if (responseDto == null)
         {
             _logger?.LogWarning("LLM diff security judge failed to parse response for chunk {Index}. Raw: {Raw}", chunk.Index, rawText);
-            return HandleError(chunk, "Failed to parse model response as valid JSON.");
+            return (HandleError(chunk, "Failed to parse model response as valid JSON."), false, "Failed to parse model response as valid JSON.");
         }
 
         var status = responseDto.Status?.Trim();
@@ -270,12 +380,12 @@ RULES:
         if (!isOk && !isSecurityIssue && !isPromptInjection && !hasFindings)
         {
             _logger?.LogWarning("LLM diff security judge returned unrecognized status '{Status}' for chunk {Index}.", status, chunk.Index);
-            return HandleError(chunk, $"Unrecognized response status: '{status}'.");
+            return (HandleError(chunk, $"Unrecognized response status: '{status}'."), false, $"Unrecognized response status: '{status}'.");
         }
 
         if (isOk && !hasFindings)
         {
-            return [];
+            return ([], false, null);
         }
 
         var findings = new List<DiffRiskFinding>();
@@ -332,7 +442,56 @@ RULES:
                 Snippet: null));
         }
 
-        return findings;
+        return (findings, false, null);
+    }
+
+    private async Task<bool> ProbeLlmAsync(CancellationToken cancellationToken)
+    {
+        using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (_options.ProbeTimeout > TimeSpan.Zero && _options.ProbeTimeout != Timeout.InfiniteTimeSpan)
+        {
+            probeCts.CancelAfter(_options.ProbeTimeout);
+        }
+
+        var messages = new ChatMessage[]
+        {
+            new(ChatRole.System, "Reply ONLY with valid JSON: {\"status\":\"OK\",\"summary\":\"ok\",\"findings\":[]}"),
+            new(ChatRole.User, "ping")
+        };
+
+        var chatOptions = new ChatOptions
+        {
+            ModelId = _options.ModelId,
+            Temperature = _options.Temperature,
+            ResponseFormat = ChatResponseFormat.Json,
+            Reasoning = new ReasoningOptions { Effort = ReasoningEffort.None }
+        };
+
+        try
+        {
+            var response = await _chatClient.GetResponseAsync(messages, chatOptions, probeCts.Token).ConfigureAwait(false);
+            if (response == null)
+            {
+                return false;
+            }
+
+            var rawText = response.Text;
+            if (string.IsNullOrWhiteSpace(rawText) && response.Messages != null && response.Messages.Count > 0)
+            {
+                rawText = string.Concat(response.Messages.Select(m => m.Text));
+            }
+
+            return !string.IsNullOrWhiteSpace(rawText);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "LLM liveness probe failed.");
+            return false;
+        }
     }
 
     private string GetSystemPrompt()

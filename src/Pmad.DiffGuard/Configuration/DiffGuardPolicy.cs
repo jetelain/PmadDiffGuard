@@ -70,6 +70,12 @@ public sealed class DiffGuardPolicy
     public int MaxConsecutiveDeletedLines { get; set; } = 3;
     public bool FailClosedOnError { get; set; } = true;
     public bool ForceFailClosedOnError { get; set; } = false;
+    public string LlmReasoningEffort { get; set; } = "low";
+    public int LlmRequestTimeoutSeconds { get; set; } = 180;
+    public bool SplitChunkOnTimeout { get; set; } = true;
+    public int MaxTimeoutSplitDepth { get; set; } = 3;
+    public int MinSplitChunkBytes { get; set; } = 4_000;
+    public int ProbeTimeoutSeconds { get; set; } = 30;
 
     // Metadata tracking
     public List<string> LoadedConfigPaths { get; set; } = [];

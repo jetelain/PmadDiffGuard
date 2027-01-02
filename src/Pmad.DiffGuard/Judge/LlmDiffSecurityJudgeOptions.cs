@@ -1,3 +1,5 @@
+using Microsoft.Extensions.AI;
+
 namespace Pmad.DiffGuard;
 
 /// <summary>
@@ -44,4 +46,34 @@ public sealed class LlmDiffSecurityJudgeOptions
     /// Optional custom system prompt overriding the default judge instructions.
     /// </summary>
     public string? CustomSystemPrompt { get; set; }
+
+    /// <summary>
+    /// Reasoning effort level requested for reasoning-capable LLM models. Default: <see cref="Microsoft.Extensions.AI.ReasoningEffort.Low"/>.
+    /// </summary>
+    public ReasoningEffort? ReasoningEffort { get; set; } = Microsoft.Extensions.AI.ReasoningEffort.Low;
+
+    /// <summary>
+    /// Per-request timeout for each LLM chunk evaluation. Default: 180 seconds.
+    /// </summary>
+    public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(180);
+
+    /// <summary>
+    /// When <see langword="true"/>, runs a lightweight liveness probe after a chunk timeout and semantically splits the chunk in half if the backend responds. Default: true.
+    /// </summary>
+    public bool SplitChunkOnTimeout { get; set; } = true;
+
+    /// <summary>
+    /// Maximum recursive split depth when retrying timed-out chunks. Default: 3.
+    /// </summary>
+    public int MaxTimeoutSplitDepth { get; set; } = 3;
+
+    /// <summary>
+    /// Minimum chunk byte size below which timeout splitting stops. Default: 4,000 bytes.
+    /// </summary>
+    public int MinSplitChunkBytes { get; set; } = 4_000;
+
+    /// <summary>
+    /// Timeout for the lightweight liveness probe executed before splitting a timed-out chunk. Default: 30 seconds.
+    /// </summary>
+    public TimeSpan ProbeTimeout { get; set; } = TimeSpan.FromSeconds(30);
 }

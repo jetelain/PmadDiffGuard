@@ -34,5 +34,10 @@ public sealed class DiffChunk
     /// Estimated token count (ByteSize / 4).
     /// </summary>
     public int EstimatedTokens => (int)Math.Ceiling(ByteSize / 4.0);
+
+    /// <summary>
+    /// Parsed file diffs contained in this chunk (retained for semantic re-splitting on timeout).
+    /// </summary>
+    internal IReadOnlyList<FileDiff>? SourceFiles { get; set; }
 }
 
